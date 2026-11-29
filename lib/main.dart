@@ -2073,7 +2073,6 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                 const SizedBox(height: 26),
                               ],
 
-                              originalContentButton(order),
                               Text(
                                 uiText('tasks', 'Aufgaben'),
                                 textDirection: appLanguage.textDirection,
