@@ -66,5 +66,13 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+
+<key>NSLocationWhenInUseUsageDescription</key>
+<string>Planyra verwendet deinen Standort beim Starten und Beenden der Arbeitszeit, um den Ort der Zeiterfassung zu dokumentieren.</string>
+
+    <key>NSCameraUsageDescription</key>
+    <string>PLANYRA benötigt die Kamera, um Fotos zu Aufgaben aufzunehmen.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>PLANYRA benötigt Zugriff auf deine Fotos, damit du Bilder zu Aufgaben auswählen kannst.</string>
 </dict>
 </plist>

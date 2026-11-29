@@ -1,9 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter/services.dart';
+import 'package:geolocator/geolocator.dart';
+import 'task_photos.dart';
+import 'services/app_language.dart';
 
 /// ------------------------------------------------------------
 /// Umgebung auswählen
@@ -19,11 +23,24 @@ const String appEnvironment = String.fromEnvironment(
 
 const bool isProduction = appEnvironment == 'production';
 
-const String apiBaseUrl = isProduction
+const String localApiBaseUrl = String.fromEnvironment(
+  'LOCAL_API_URL',
+  defaultValue: 'http://127.0.0.1:8000/api/employee',
+);
+
+const String apiBaseUrl = appEnvironment == 'local'
+    ? localApiBaseUrl
+    : isProduction
     ? 'https://planyra.de/api/employee'
     : 'https://staging.planyra.de/api/employee';
 
 const FlutterSecureStorage secureStorage = FlutterSecureStorage();
+
+const String employeeTokenKey = appEnvironment == 'local'
+    ? 'employee_token_local'
+    : isProduction
+    ? 'employee_token'
+    : 'employee_token_staging';
 
 const planyraBlue = Color(0xFF2563EB);
 const planyraGreen = Color(0xFF16A34A);
@@ -46,7 +63,7 @@ class MyApp extends StatelessWidget {
   static const Color line = Color(0xFFE5EAF2);
 
   Future<String?> loadSavedToken() async {
-    return secureStorage.read(key: 'employee_token');
+    return secureStorage.read(key: employeeTokenKey);
   }
 
   @override
@@ -128,7 +145,7 @@ class _LoginScreenState extends State<LoginScreen> {
           return;
         }
 
-        await secureStorage.write(key: 'employee_token', value: token);
+        await secureStorage.write(key: employeeTokenKey, value: token);
 
         if (!mounted) return;
 
@@ -274,6 +291,173 @@ class TimeScreen extends StatefulWidget {
 }
 
 class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
+  final AppLanguage appLanguage = AppLanguage();
+
+  DateTime? _lastLanguageRefresh;
+  bool _languageRefreshRunning = false;
+
+  Future<void> refreshLanguageSettings({bool force = false}) async {
+    if (!mounted || _languageRefreshRunning || widget.token.trim().isEmpty) {
+      return;
+    }
+
+    final now = DateTime.now();
+    final lastRefresh = _lastLanguageRefresh;
+
+    if (!force &&
+        lastRefresh != null &&
+        now.difference(lastRefresh).inSeconds < 60) {
+      return;
+    }
+
+    _languageRefreshRunning = true;
+    _lastLanguageRefresh = now;
+
+    try {
+      await appLanguage.load(baseUrl: apiBaseUrl, token: widget.token);
+    } finally {
+      _languageRefreshRunning = false;
+    }
+  }
+
+  String uiText(String key, String original) {
+    return appLanguage.translate(key, original);
+  }
+
+  Widget originalContentButton(dynamic order) {
+    if (!appLanguage.enabled || appLanguage.language == 'de' || order is! Map) {
+      return const SizedBox.shrink();
+    }
+
+    final originals = <String>[];
+
+    void addOriginal(dynamic item, String field, {dynamic parentOrder}) {
+      if (item is! Map) return;
+
+      final original = item[field]?.toString();
+
+      final translated = translatedContent(
+        item,
+        field,
+        parentOrder: parentOrder,
+      );
+
+      if (original != null &&
+          original.trim().isNotEmpty &&
+          translated != null &&
+          translated != original) {
+        originals.add(original);
+      }
+    }
+
+    addOriginal(order, 'object_name');
+    addOriginal(order, 'special_object_name');
+    addOriginal(order, 'title');
+    addOriginal(order, 'description');
+
+    final tasks = order['tasks'];
+
+    if (tasks is List) {
+      for (final task in tasks) {
+        addOriginal(task, 'name', parentOrder: order);
+
+        addOriginal(task, 'description', parentOrder: order);
+      }
+    }
+
+    if (originals.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    return TextButton.icon(
+      icon: const Icon(Icons.translate_rounded, size: 18),
+      label: Text(
+        uiText('show_original', 'Original anzeigen'),
+        textDirection: appLanguage.textDirection,
+      ),
+      onPressed: () {
+        showDialog<void>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: Text(
+              uiText('show_original', 'Original anzeigen'),
+              textDirection: appLanguage.textDirection,
+            ),
+            content: SizedBox(
+              width: 420,
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (int i = 0; i < originals.length; i++) ...[
+                      if (i > 0) const Divider(),
+                      SelectableText(
+                        originals[i],
+                        textDirection: TextDirection.ltr,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          color: MyApp.black,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('OK'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  String? translatedContent(
+    dynamic item,
+    String field, {
+    dynamic parentOrder,
+    bool showOriginal = false,
+  }) {
+    if (item is! Map) return null;
+
+    final original = item[field]?.toString();
+
+    if (!appLanguage.enabled || showOriginal) {
+      return original;
+    }
+
+    final languageContext = parentOrder ?? item;
+
+    if (languageContext is! Map ||
+        languageContext['translation_language'] != appLanguage.language) {
+      return original;
+    }
+
+    final translations = item['translations'];
+
+    if (translations is Map) {
+      final translated = translations[field];
+
+      if (translated is String && translated.trim().isNotEmpty) {
+        return translated;
+      }
+    }
+
+    return original;
+  }
+
+  void onLanguageChanged() {
+    if (mounted) setState(() {});
+  }
+
+  final ValueNotifier<bool> photoDocumentationEnabled = ValueNotifier(false);
+  int _photoModuleRequest = 0;
+
   int _selectedNavigationIndex = 0;
   Timer? _refreshTimer;
   Timer? _clockTimer;
@@ -294,6 +478,8 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
 
   Map<String, dynamic>? runningEntry;
   Map<String, dynamic>? runningOrderTime;
+  int serverOrderSeconds = 0;
+  DateTime? serverOrderSecondsSyncedAt;
 
   List<dynamic> orders = [];
   Map<String, dynamic>? selectedOrder;
@@ -328,6 +514,10 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
 
     selectedWeekStart = startOfWeek(DateTime.now());
 
+    appLanguage.addListener(onLanguageChanged);
+
+    appLanguage.load(baseUrl: apiBaseUrl, token: widget.token);
+
     loadAll();
 
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -346,7 +536,82 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
 
     _refreshTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       refreshAppDataSilently();
+      refreshLanguageSettings();
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant TimeScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.token != widget.token) {
+      _lastLanguageRefresh = null;
+      appLanguage.reset();
+
+      appLanguage.load(baseUrl: apiBaseUrl, token: widget.token);
+      _photoModuleRequest++;
+      photoDocumentationEnabled.value = false;
+    }
+  }
+
+  Future<void> loadPhotoModule() async {
+    final request = ++_photoModuleRequest;
+    photoDocumentationEnabled.value = false;
+
+    void setEnabled(bool enabled) {
+      if (mounted && request == _photoModuleRequest) {
+        photoDocumentationEnabled.value = enabled;
+      }
+    }
+
+    void log(String message) {
+      if (kDebugMode) debugPrint('Fotomodul: $message');
+    }
+
+    if (widget.token.trim().isEmpty) {
+      log('Kein Mitarbeiter-Token vorhanden.');
+      setEnabled(false);
+      return;
+    }
+    log('Mitarbeiter-Token vorhanden; Gültigkeit wird durch /me geprüft.');
+    try {
+      final response = await http.get(
+        Uri.parse('$apiBaseUrl/me'),
+        headers: {
+          'Authorization': 'Bearer ${widget.token}',
+          'Accept': 'application/json',
+        },
+      );
+      log('/me HTTP ${response.statusCode}');
+      if (response.statusCode != 200) {
+        log(
+          response.statusCode == 401 || response.statusCode == 403
+              ? 'Authentifizierung oder Berechtigung fehlgeschlagen.'
+              : 'API-Anfrage fehlgeschlagen.',
+        );
+        setEnabled(false);
+        return;
+      }
+      final data = jsonDecode(response.body);
+      if (data is! Map || data['photo_documentation_enabled'] is! bool) {
+        log('Ungültiges Antwortformat für den Modulstatus.');
+        setEnabled(false);
+        return;
+      }
+      final enabled = data['photo_documentation_enabled'] as bool;
+      log(
+        'Authentifizierung erfolgreich; Modul ${enabled ? 'aktiv' : 'inaktiv'}.',
+      );
+      setEnabled(enabled);
+    } on FormatException {
+      log('Ungültiges JSON in der API-Antwort.');
+      setEnabled(false);
+    } on http.ClientException {
+      log('Netzwerk- oder Transportfehler.');
+      setEnabled(false);
+    } catch (_) {
+      log('Unerwarteter Fehler bei der Modulabfrage.');
+      setEnabled(false);
+    }
   }
 
   Future<void> refreshAppDataSilently() async {
@@ -374,6 +639,7 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
 
     if (state == AppLifecycleState.resumed) {
       refreshAppDataSilently();
+      refreshLanguageSettings(force: true);
     }
   }
 
@@ -383,6 +649,11 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
 
     _clockTimer?.cancel();
     _refreshTimer?.cancel();
+    _photoModuleRequest++;
+    photoDocumentationEnabled.dispose();
+
+    appLanguage.removeListener(onLanguageChanged);
+    appLanguage.dispose();
     customerSearchController.dispose();
     historySearchController.dispose();
 
@@ -390,7 +661,8 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> logout() async {
-    await secureStorage.delete(key: 'employee_token');
+    appLanguage.reset();
+    await secureStorage.delete(key: employeeTokenKey);
 
     if (!mounted) return;
 
@@ -480,8 +752,15 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
       if (response.statusCode == 200) {
         final Map<String, dynamic> data = jsonDecode(response.body);
 
+        final int seconds = parseInteger(
+          data['seconds'] ?? data['duration_seconds'],
+          fallback: 0,
+        );
+
         setState(() {
           runningOrderTime = data['order_time_segment'];
+          serverOrderSeconds = seconds;
+          serverOrderSecondsSyncedAt = DateTime.now();
         });
       } else if (response.statusCode == 401) {
         await logout();
@@ -568,8 +847,11 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Wochenaufträge konnten nicht geladen werden: '
-              '${response.statusCode}',
+              uiText(
+                    'week_orders_load_failed',
+                    'Wochenaufträge konnten nicht geladen werden',
+                  ) +
+                  ': ${response.statusCode}',
             ),
           ),
         );
@@ -586,7 +868,15 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
         });
 
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Fehler beim Laden der Wochenaufträge: $e')),
+          SnackBar(
+            content: Text(
+              uiText(
+                    'week_orders_error',
+                    'Fehler beim Laden der Wochenaufträge',
+                  ) +
+                  ': $e',
+            ),
+          ),
         );
       }
     } finally {
@@ -632,8 +922,11 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Historie konnte nicht geladen werden: '
-              '${response.statusCode}',
+              uiText(
+                    'history_load_failed',
+                    'Historie konnte nicht geladen werden',
+                  ) +
+                  ': ${response.statusCode}',
             ),
           ),
         );
@@ -646,7 +939,11 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
       });
 
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Fehler beim Laden der Historie: $e')),
+        SnackBar(
+          content: Text(
+            uiText('history_error', 'Fehler beim Laden der Historie') + ': $e',
+          ),
+        ),
       );
     } finally {
       if (mounted) {
@@ -657,6 +954,45 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
     }
   }
 
+  Future<Position?> getCurrentPositionSafe() async {
+    try {
+      final bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
+
+      if (!serviceEnabled) {
+        debugPrint('Standortdienste sind deaktiviert.');
+        return null;
+      }
+
+      LocationPermission permission = await Geolocator.checkPermission();
+
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+
+      if (permission == LocationPermission.denied) {
+        debugPrint('Standortberechtigung wurde abgelehnt.');
+        return null;
+      }
+
+      if (permission == LocationPermission.deniedForever) {
+        debugPrint('Standortberechtigung wurde dauerhaft abgelehnt.');
+        return null;
+      }
+
+      final Position position = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 10),
+        ),
+      );
+
+      return position;
+    } catch (e) {
+      debugPrint('GPS konnte nicht ermittelt werden: $e');
+      return null;
+    }
+  }
+
   Future<void> startTime() async {
     final Map<String, dynamic> body = {};
 
@@ -664,6 +1000,22 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
 
     if (orderId != null) {
       body['order_id'] = orderId;
+    }
+
+    final Position? position = await getCurrentPositionSafe();
+
+    if (position != null) {
+      body['latitude'] = position.latitude;
+      body['longitude'] = position.longitude;
+      body['accuracy'] = position.accuracy;
+
+      debugPrint(
+        'GPS START: ${position.latitude}, '
+        '${position.longitude}, '
+        'Genauigkeit: ${position.accuracy} m',
+      );
+    } else {
+      debugPrint('Arbeitszeit wird ohne GPS gestartet.');
     }
 
     try {
@@ -687,8 +1039,11 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Arbeitszeit konnte nicht gestartet werden: '
-              '${response.statusCode}',
+              uiText(
+                    'work_start_failed',
+                    'Arbeitszeit konnte nicht gestartet werden',
+                  ) +
+                  ': ${response.statusCode}',
             ),
           ),
         );
@@ -697,12 +1052,38 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
       if (!mounted) return;
 
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Verbindungsfehler beim Starten: $e')),
+        SnackBar(
+          content: Text(
+            uiText(
+                  'work_start_connection_failed',
+                  'Verbindungsfehler beim Starten',
+                ) +
+                ': $e',
+          ),
+        ),
       );
     }
   }
 
   Future<void> stopTime({required bool finishDay}) async {
+    final Map<String, dynamic> body = {'finish_day': finishDay};
+
+    final Position? position = await getCurrentPositionSafe();
+
+    if (position != null) {
+      body['latitude'] = position.latitude;
+      body['longitude'] = position.longitude;
+      body['accuracy'] = position.accuracy;
+
+      debugPrint(
+        'GPS STOP: ${position.latitude}, '
+        '${position.longitude}, '
+        'Genauigkeit: ${position.accuracy} m',
+      );
+    } else {
+      debugPrint('Arbeitszeit wird ohne GPS gestoppt.');
+    }
+
     try {
       final response = await http.post(
         Uri.parse('$apiBaseUrl/time/stop'),
@@ -711,7 +1092,7 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
           'Accept': 'application/json',
           'Content-Type': 'application/json',
         },
-        body: jsonEncode({'finish_day': finishDay}),
+        body: jsonEncode(body),
       );
 
       if (!mounted) return;
@@ -724,8 +1105,11 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Arbeitszeit konnte nicht gestoppt werden: '
-              '${response.statusCode}',
+              uiText(
+                    'work_stop_failed',
+                    'Arbeitszeit konnte nicht gestoppt werden',
+                  ) +
+                  ': ${response.statusCode}',
             ),
           ),
         );
@@ -734,15 +1118,32 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
       if (!mounted) return;
 
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Verbindungsfehler beim Stoppen: $e')),
+        SnackBar(
+          content: Text(
+            uiText(
+                  'work_stop_connection_failed',
+                  'Verbindungsfehler beim Stoppen',
+                ) +
+                ': $e',
+          ),
+        ),
       );
     }
   }
 
-  Future<void> toggleTask(int orderId, int taskId, bool completed) async {
+  Future<void> toggleTask(
+    int orderId,
+    int taskId,
+    bool completed, {
+    required bool isSpecial,
+  }) async {
     try {
+      final String path = isSpecial
+          ? '/orders/$orderId/special-tasks/$taskId/toggle'
+          : '/orders/$orderId/tasks/$taskId/toggle';
+
       final response = await http.post(
-        Uri.parse('$apiBaseUrl/orders/$orderId/tasks/$taskId/toggle'),
+        Uri.parse('$apiBaseUrl$path'),
         headers: {
           'Authorization': 'Bearer ${widget.token}',
           'Accept': 'application/json',
@@ -754,16 +1155,18 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
       if (!mounted) return;
 
       if (response.statusCode == 200) {
-        await loadCurrentOrderTime();
-        await loadOrders();
+        await Future.wait([loadOrders(), loadWeekOrders(silent: true)]);
       } else if (response.statusCode == 401) {
         await logout();
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Aufgabe konnte nicht aktualisiert werden: '
-              '${response.statusCode}',
+              uiText(
+                    'task_update_failed',
+                    'Aufgabe konnte nicht aktualisiert werden',
+                  ) +
+                  ': ${response.statusCode}',
             ),
           ),
         );
@@ -773,7 +1176,13 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Verbindungsfehler beim Aktualisieren der Aufgabe: $e'),
+          content: Text(
+            uiText(
+                  'task_update_connection_failed',
+                  'Verbindungsfehler beim Aktualisieren der Aufgabe',
+                ) +
+                ': $e',
+          ),
         ),
       );
     }
@@ -814,41 +1223,45 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
 
   Future<bool> saveInternalNotes(int orderId, String notes) async {
     try {
-      final response = await http.patch(
-        Uri.parse('$apiBaseUrl/orders/$orderId/internal-notes'),
-        headers: {
-          'Authorization': 'Bearer ${widget.token}',
-          'Accept': 'application/json',
-          'Content-Type': 'application/json',
-        },
-        body: jsonEncode({'internal_notes': notes}),
-      );
+      debugPrint('NOTE_SAVE_V3: sending PATCH');
+
+      final response = await http
+          .patch(
+            Uri.parse('$apiBaseUrl/orders/$orderId/internal-notes'),
+            headers: {
+              'Authorization': 'Bearer ${widget.token}',
+              'Accept': 'application/json',
+              'Content-Type': 'application/json; charset=utf-8',
+            },
+            body: jsonEncode({'internal_notes': notes}),
+          )
+          .timeout(const Duration(seconds: 20));
+
+      debugPrint('NOTE_SAVE_V3: HTTP ${response.statusCode}');
 
       if (!mounted) return false;
 
-      if (response.statusCode == 200) {
-        await Future.wait([
-          loadCurrentOrderTime(),
-          loadOrders(),
-          loadWeekOrders(silent: true),
-        ]);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        try {
+          await Future.wait([
+            loadCurrentOrderTime(),
+            loadOrders(),
+            loadWeekOrders(silent: true),
+          ]);
+        } catch (_) {
+          debugPrint('NOTE_SAVE_V3: saved, refresh failed');
+        }
 
         return true;
       }
 
       if (response.statusCode == 401) {
         await logout();
-        return false;
       }
-
-      debugPrint(
-        'Notizen konnten nicht gespeichert werden: '
-        '${response.statusCode} ${response.body}',
-      );
 
       return false;
     } catch (e) {
-      debugPrint('Fehler beim Speichern der Notizen: $e');
+      debugPrint('NOTE_SAVE_V3: request failed (${e.runtimeType})');
       return false;
     }
   }
@@ -870,17 +1283,24 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
 
         if (!mounted) return;
 
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Auftragszeit gestartet')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              uiText('order_time_started', 'Auftragszeit gestartet'),
+            ),
+          ),
+        );
       } else if (response.statusCode == 401) {
         await logout();
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Auftragszeit konnte nicht gestartet werden: '
-              '${response.statusCode}',
+              uiText(
+                    'order_start_failed',
+                    'Auftragszeit konnte nicht gestartet werden',
+                  ) +
+                  ': ${response.statusCode}',
             ),
           ),
         );
@@ -890,7 +1310,13 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Verbindungsfehler beim Starten der Auftragszeit: $e'),
+          content: Text(
+            uiText(
+                  'order_start_connection_failed',
+                  'Verbindungsfehler beim Starten der Auftragszeit',
+                ) +
+                ': $e',
+          ),
         ),
       );
     }
@@ -913,17 +1339,24 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
 
         if (!mounted) return;
 
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Auftragszeit gestoppt')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              uiText('order_time_stopped', 'Auftragszeit gestoppt'),
+            ),
+          ),
+        );
       } else if (response.statusCode == 401) {
         await logout();
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Auftragszeit konnte nicht gestoppt werden: '
-              '${response.statusCode}',
+              uiText(
+                    'order_stop_failed',
+                    'Auftragszeit konnte nicht gestoppt werden',
+                  ) +
+                  ': ${response.statusCode}',
             ),
           ),
         );
@@ -933,30 +1366,50 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Verbindungsfehler beim Stoppen der Auftragszeit: $e'),
+          content: Text(
+            uiText(
+                  'order_stop_connection_failed',
+                  'Verbindungsfehler beim Stoppen der Auftragszeit',
+                ) +
+                ': $e',
+          ),
         ),
       );
     }
   }
 
   void showTaskSheet(Map<String, dynamic> order) {
+    loadPhotoModule();
     final int? orderId = int.tryParse(
       (order['order_id'] ?? order['id'])?.toString() ?? '',
     );
 
     final List<dynamic> tasks = List<dynamic>.from(order['tasks'] ?? []);
 
-    final notesController = TextEditingController(
-      text: order['internal_notes']?.toString() ?? '',
-    );
+    final bool isSpecialOrder =
+        order['is_special'] == true || order['order_type'] == 'special';
+
+    String noteOriginal = order['internal_notes']?.toString() ?? '';
+
+    String noteTranslated =
+        translatedContent(order, 'internal_notes') ?? noteOriginal;
+
+    String noteBaseline = noteTranslated;
+    bool noteShowOriginal = false;
+
+    final notesController = TextEditingController(text: noteBaseline);
 
     bool noteSaved = false;
     bool noteSaveFailed = false;
     bool isSavingNote = false;
+
+    Timer? liveNoteTimer;
+    bool noteSheetClosed = false;
+
     bool phoneCopied = false;
     bool emailCopied = false;
 
-    showModalBottomSheet(
+    final noteSheetFuture = showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.white,
@@ -966,22 +1419,129 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
       builder: (sheetContext) {
         return StatefulBuilder(
           builder: (sheetContext, setSheetState) {
+            liveNoteTimer ??= Timer.periodic(const Duration(seconds: 2), (_) {
+              if (noteSheetClosed || !mounted || !sheetContext.mounted) {
+                liveNoteTimer?.cancel();
+                return;
+              }
+
+              if (!appLanguage.enabled ||
+                  isSavingNote ||
+                  _isAutoRefreshing ||
+                  orderId == null) {
+                return;
+              }
+
+              Map<String, dynamic>? latestOrder;
+
+              for (final item in [...orders, ...weekOrders]) {
+                if (item is! Map) continue;
+
+                final itemId = int.tryParse(
+                  (item['order_id'] ?? item['id'])?.toString() ?? '',
+                );
+
+                if (itemId == orderId) {
+                  latestOrder = Map<String, dynamic>.from(item);
+                  break;
+                }
+              }
+
+              if (latestOrder == null) return;
+
+              final latest = latestOrder;
+
+              final newOriginal = latest['internal_notes']?.toString() ?? '';
+
+              if (notesController.text != noteBaseline ||
+                  MediaQuery.of(sheetContext).viewInsets.bottom > 0) {
+                return;
+              }
+
+              String newTranslation =
+                  translatedContent(latest, 'internal_notes') ?? newOriginal;
+
+              if (newOriginal == noteOriginal &&
+                  newTranslation == newOriginal &&
+                  noteTranslated != noteOriginal &&
+                  latest['translation_language'] ==
+                      order['translation_language']) {
+                newTranslation = noteTranslated;
+              }
+
+              final newSender = latest['internal_notes_last_sender'];
+
+              if (newOriginal == noteOriginal &&
+                  newTranslation == noteTranslated &&
+                  newSender == order['internal_notes_last_sender']) {
+                return;
+              }
+
+              setSheetState(() {
+                noteOriginal = newOriginal;
+                noteTranslated = newTranslation;
+
+                noteBaseline = noteShowOriginal ? noteOriginal : noteTranslated;
+
+                notesController.text = noteBaseline;
+
+                order['internal_notes'] = newOriginal;
+
+                order['internal_notes_last_sender'] = newSender;
+
+                order['translation_language'] = latest['translation_language'];
+
+                final translations = order['translations'];
+
+                final updatedTranslations = translations is Map
+                    ? Map<String, dynamic>.from(translations)
+                    : <String, dynamic>{};
+
+                updatedTranslations.remove('internal_notes');
+
+                final latestTranslations = latest['translations'];
+
+                if (latestTranslations is Map &&
+                    latestTranslations.containsKey('internal_notes')) {
+                  updatedTranslations['internal_notes'] =
+                      latestTranslations['internal_notes'];
+                }
+
+                order['translations'] = updatedTranslations;
+              });
+            });
+
             final bool keyboardOpen =
                 MediaQuery.of(sheetContext).viewInsets.bottom > 0;
 
             final String customerName =
                 order['customer']?['name']?.toString() ??
                 order['customer_name']?.toString() ??
-                'Kunde';
+                uiText('customer', 'Kunde');
 
             final Map<String, dynamic> objectSite = order['object_site'] is Map
                 ? Map<String, dynamic>.from(order['object_site'])
                 : <String, dynamic>{};
 
-            final String objectName =
-                objectSite['name']?.toString().trim().isNotEmpty == true
-                ? objectSite['name'].toString()
-                : 'Objekt';
+            final String objectName = displayObjectName(order);
+
+            final List<dynamic> teamMembers = order['team_members'] is List
+                ? List<dynamic>.from(order['team_members'] as List)
+                : <dynamic>[];
+
+            final String teamText = teamMembers
+                .map((member) {
+                  if (member is! Map) {
+                    return '';
+                  }
+
+                  return (member['name'] ?? '').toString().trim();
+                })
+                .where((name) => name.isNotEmpty)
+                .join(', ');
+
+            final bool showTeam =
+                order['is_special'] == true && teamText.isNotEmpty;
 
             final String objectStreet =
                 objectSite['street']?.toString().trim() ?? '';
@@ -1070,9 +1630,47 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                 ),
                               ),
 
-                              if (objectAddress.isNotEmpty) ...[
-                                const SizedBox(height: 14),
+                              if (showTeam) ...[
+                                const SizedBox(height: 10),
 
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 8,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFEFF6FF),
+                                    borderRadius: BorderRadius.circular(999),
+                                    border: Border.all(
+                                      color: const Color(0xFFBFDBFE),
+                                    ),
+                                  ),
+                                  child: Text(
+                                    uiText('team', 'Team') + ': $teamText',
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w700,
+                                      color: MyApp.blue,
+                                    ),
+                                  ),
+                                ),
+                              ],
+
+                              const SizedBox(height: 24),
+                            ],
+                          ),
+                        ),
+
+                      Expanded(
+                        child: SingleChildScrollView(
+                          padding: const EdgeInsets.fromLTRB(22, 0, 22, 18),
+                          keyboardDismissBehavior:
+                              ScrollViewKeyboardDismissBehavior.onDrag,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              if (objectAddress.isNotEmpty) ...[
                                 Row(
                                   mainAxisAlignment: MainAxisAlignment.center,
                                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -1097,12 +1695,119 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                     ),
                                   ],
                                 ),
+
+                                const SizedBox(height: 18),
                               ],
+
+                              Text(
+                                uiText('message', 'Nachricht'),
+                                textDirection: appLanguage.textDirection,
+                                style: TextStyle(
+                                  fontSize: 22,
+                                  fontWeight: FontWeight.w900,
+                                  color: MyApp.black,
+                                ),
+                              ),
+
+                              const SizedBox(height: 12),
+
+                              TextField(
+                                controller: notesController,
+                                readOnly: isSavingNote,
+                                textDirection: appLanguage.textDirection,
+                                minLines: 4,
+                                maxLines: 8,
+                                keyboardType: TextInputType.multiline,
+                                textInputAction: TextInputAction.newline,
+                                scrollPadding: const EdgeInsets.only(
+                                  bottom: 160,
+                                ),
+                                style: const TextStyle(
+                                  fontSize: 17,
+                                  color: MyApp.black,
+                                ),
+                                decoration: InputDecoration(
+                                  hintText: uiText(
+                                    'enter_message',
+                                    'Nachricht eingeben...',
+                                  ),
+                                  hintStyle: const TextStyle(
+                                    color: MyApp.muted,
+                                  ),
+                                  filled: true,
+                                  fillColor: Colors.white,
+                                  contentPadding: const EdgeInsets.all(18),
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(18),
+                                  ),
+                                  enabledBorder: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(18),
+                                    borderSide: const BorderSide(
+                                      color: MyApp.line,
+                                    ),
+                                  ),
+                                  focusedBorder: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(18),
+                                    borderSide: const BorderSide(
+                                      color: MyApp.blue,
+                                      width: 1.5,
+                                    ),
+                                  ),
+                                ),
+                              ),
+
+                              if (appLanguage.enabled &&
+                                  noteOriginal != noteTranslated)
+                                TextButton(
+                                  onPressed: isSavingNote
+                                      ? null
+                                      : () {
+                                          if (notesController.text !=
+                                              noteBaseline) {
+                                            ScaffoldMessenger.of(
+                                              context,
+                                            ).showSnackBar(
+                                              SnackBar(
+                                                content: Text(
+                                                  uiText(
+                                                    'save_message',
+                                                    'Nachricht speichern',
+                                                  ),
+                                                ),
+                                              ),
+                                            );
+                                            return;
+                                          }
+
+                                          setSheetState(() {
+                                            noteShowOriginal =
+                                                !noteShowOriginal;
+
+                                            noteBaseline = noteShowOriginal
+                                                ? noteOriginal
+                                                : noteTranslated;
+
+                                            notesController.text = noteBaseline;
+                                          });
+                                        },
+                                  child: Text(
+                                    noteShowOriginal
+                                        ? uiText(
+                                            'show_translation',
+                                            'Übersetzung anzeigen',
+                                          )
+                                        : uiText(
+                                            'show_original',
+                                            'Original anzeigen',
+                                          ),
+                                    textDirection: appLanguage.textDirection,
+                                  ),
+                                ),
 
                               if (objectContactPerson.isNotEmpty ||
                                   objectPhone.isNotEmpty ||
                                   objectEmail.isNotEmpty) ...[
-                                const SizedBox(height: 12),
+                                const SizedBox(height: 18),
 
                                 Container(
                                   width: double.infinity,
@@ -1175,8 +1880,14 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
 
                                             IconButton(
                                               tooltip: phoneCopied
-                                                  ? 'Telefonnummer kopiert'
-                                                  : 'Telefonnummer kopieren',
+                                                  ? uiText(
+                                                      'phone_copied',
+                                                      'Telefonnummer kopiert',
+                                                    )
+                                                  : uiText(
+                                                      'copy_phone',
+                                                      'Telefonnummer kopieren',
+                                                    ),
                                               padding: EdgeInsets.zero,
                                               constraints: const BoxConstraints(
                                                 minWidth: 34,
@@ -1199,8 +1910,9 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                                   ),
                                                 );
 
-                                                if (!sheetContext.mounted)
+                                                if (!sheetContext.mounted) {
                                                   return;
+                                                }
 
                                                 setSheetState(() {
                                                   phoneCopied = true;
@@ -1211,8 +1923,9 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                                     milliseconds: 1500,
                                                   ),
                                                   () {
-                                                    if (!sheetContext.mounted)
+                                                    if (!sheetContext.mounted) {
                                                       return;
+                                                    }
 
                                                     setSheetState(() {
                                                       phoneCopied = false;
@@ -1257,8 +1970,14 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
 
                                             IconButton(
                                               tooltip: emailCopied
-                                                  ? 'E-Mail-Adresse kopiert'
-                                                  : 'E-Mail-Adresse kopieren',
+                                                  ? uiText(
+                                                      'email_copied',
+                                                      'E-Mail-Adresse kopiert',
+                                                    )
+                                                  : uiText(
+                                                      'copy_email',
+                                                      'E-Mail-Adresse kopieren',
+                                                    ),
                                               padding: EdgeInsets.zero,
                                               constraints: const BoxConstraints(
                                                 minWidth: 34,
@@ -1281,8 +2000,9 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                                   ),
                                                 );
 
-                                                if (!sheetContext.mounted)
+                                                if (!sheetContext.mounted) {
                                                   return;
+                                                }
 
                                                 setSheetState(() {
                                                   emailCopied = true;
@@ -1293,8 +2013,9 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                                     milliseconds: 1500,
                                                   ),
                                                   () {
-                                                    if (!sheetContext.mounted)
+                                                    if (!sheetContext.mounted) {
                                                       return;
+                                                    }
 
                                                     setSheetState(() {
                                                       emailCopied = false;
@@ -1311,24 +2032,14 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                 ),
                               ],
 
-                              const SizedBox(height: 24),
-                            ],
-                          ),
-                        ),
+                              const SizedBox(height: 26),
 
-                      Expanded(
-                        child: SingleChildScrollView(
-                          padding: const EdgeInsets.fromLTRB(22, 0, 22, 18),
-                          keyboardDismissBehavior:
-                              ScrollViewKeyboardDismissBehavior.onDrag,
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
                               if ((order['description'] ?? '')
                                   .toString()
                                   .isNotEmpty) ...[
-                                const Text(
-                                  'Beschreibung',
+                                Text(
+                                  uiText('description', 'Beschreibung'),
+                                  textDirection: appLanguage.textDirection,
                                   style: TextStyle(
                                     fontSize: 22,
                                     fontWeight: FontWeight.w900,
@@ -1347,7 +2058,9 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                     border: Border.all(color: MyApp.line),
                                   ),
                                   child: Text(
-                                    order['description'].toString(),
+                                    translatedContent(order, 'description') ??
+                                        '',
+                                    textDirection: appLanguage.textDirection,
                                     style: const TextStyle(
                                       fontSize: 18,
                                       height: 1.45,
@@ -1360,8 +2073,10 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                 const SizedBox(height: 26),
                               ],
 
-                              const Text(
-                                'Aufgaben',
+                              originalContentButton(order),
+                              Text(
+                                uiText('tasks', 'Aufgaben'),
+                                textDirection: appLanguage.textDirection,
                                 style: TextStyle(
                                   fontSize: 22,
                                   fontWeight: FontWeight.w900,
@@ -1380,8 +2095,12 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                     borderRadius: BorderRadius.circular(18),
                                     border: Border.all(color: MyApp.line),
                                   ),
-                                  child: const Text(
-                                    'Keine Aufgaben für diesen Auftrag hinterlegt.',
+                                  child: Text(
+                                    uiText(
+                                      'no_tasks',
+                                      'Keine Aufgaben für diesen Auftrag hinterlegt.',
+                                    ),
+                                    textDirection: appLanguage.textDirection,
                                     style: TextStyle(
                                       fontSize: 17,
                                       color: MyApp.muted,
@@ -1405,108 +2124,104 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                         borderRadius: BorderRadius.circular(18),
                                         border: Border.all(color: MyApp.line),
                                       ),
-                                      child: CheckboxListTile(
-                                        contentPadding: EdgeInsets.zero,
-                                        controlAffinity:
-                                            ListTileControlAffinity.leading,
-                                        value: completed,
-                                        activeColor: MyApp.blue,
-                                        title: Text(
-                                          task['name']?.toString() ?? 'Aufgabe',
-                                          style: const TextStyle(
-                                            fontSize: 18,
-                                            fontWeight: FontWeight.w700,
-                                            color: MyApp.black,
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          CheckboxListTile(
+                                            contentPadding: EdgeInsets.zero,
+                                            controlAffinity:
+                                                ListTileControlAffinity.leading,
+                                            value: completed,
+                                            activeColor: MyApp.blue,
+                                            title: Text(
+                                              translatedContent(
+                                                    task,
+                                                    'name',
+                                                    parentOrder: order,
+                                                  ) ??
+                                                  uiText('task', 'Aufgabe'),
+                                              textDirection:
+                                                  appLanguage.textDirection,
+                                              style: const TextStyle(
+                                                fontSize: 18,
+                                                fontWeight: FontWeight.w700,
+                                                color: MyApp.black,
+                                              ),
+                                            ),
+                                            subtitle:
+                                                task['description'] != null &&
+                                                    task['description']
+                                                        .toString()
+                                                        .isNotEmpty
+                                                ? Text(
+                                                    translatedContent(
+                                                          task,
+                                                          'description',
+                                                          parentOrder: order,
+                                                        ) ??
+                                                        '',
+                                                    textDirection: appLanguage
+                                                        .textDirection,
+                                                    style: const TextStyle(
+                                                      fontSize: 15,
+                                                      color: MyApp.muted,
+                                                    ),
+                                                  )
+                                                : null,
+                                            onChanged: (value) async {
+                                              task['completed'] = value == true;
+
+                                              setSheetState(() {});
+
+                                              final int? taskId = int.tryParse(
+                                                task['id']?.toString() ?? '',
+                                              );
+
+                                              if (orderId != null &&
+                                                  taskId != null) {
+                                                await toggleTask(
+                                                  orderId,
+                                                  taskId,
+                                                  value == true,
+                                                  isSpecial: isSpecialOrder,
+                                                );
+                                              }
+                                            },
                                           ),
-                                        ),
-                                        subtitle:
-                                            task['description'] != null &&
-                                                task['description']
-                                                    .toString()
-                                                    .isNotEmpty
-                                            ? Text(
-                                                task['description'].toString(),
-                                                style: const TextStyle(
-                                                  fontSize: 15,
-                                                  color: MyApp.muted,
+                                          ValueListenableBuilder<bool>(
+                                            valueListenable:
+                                                photoDocumentationEnabled,
+                                            builder: (context, enabled, child) {
+                                              final taskId = int.tryParse(
+                                                task['id']?.toString() ?? '',
+                                              );
+                                              if (!enabled ||
+                                                  orderId == null ||
+                                                  taskId == null) {
+                                                return const SizedBox.shrink();
+                                              }
+                                              return TaskPhotos(
+                                                translate:
+                                                    appLanguage.translate,
+                                                textDirection:
+                                                    appLanguage.textDirection,
+                                                key: ValueKey(
+                                                  '${orderId}_${isSpecialOrder}_${taskId}',
                                                 ),
-                                              )
-                                            : null,
-                                        onChanged: (value) async {
-                                          task['completed'] = value == true;
-
-                                          setSheetState(() {});
-
-                                          final int? taskId = int.tryParse(
-                                            task['id']?.toString() ?? '',
-                                          );
-
-                                          if (orderId != null &&
-                                              taskId != null) {
-                                            await toggleTask(
-                                              orderId,
-                                              taskId,
-                                              value == true,
-                                            );
-                                          }
-                                        },
+                                                baseUrl: apiBaseUrl,
+                                                token: widget.token,
+                                                orderId: orderId,
+                                                taskId: taskId,
+                                                isSpecial: isSpecialOrder,
+                                              );
+                                            },
+                                          ),
+                                        ],
                                       ),
                                     );
                                   }).toList(),
                                 ),
-
-                              const SizedBox(height: 18),
-
-                              const Text(
-                                'Nachricht',
-                                style: TextStyle(
-                                  fontSize: 22,
-                                  fontWeight: FontWeight.w900,
-                                  color: MyApp.black,
-                                ),
-                              ),
-
-                              const SizedBox(height: 12),
-
-                              TextField(
-                                controller: notesController,
-                                minLines: 4,
-                                maxLines: 8,
-                                keyboardType: TextInputType.multiline,
-                                textInputAction: TextInputAction.newline,
-                                scrollPadding: const EdgeInsets.only(
-                                  bottom: 160,
-                                ),
-                                style: const TextStyle(
-                                  fontSize: 17,
-                                  color: MyApp.black,
-                                ),
-                                decoration: InputDecoration(
-                                  hintText: 'Nachricht eingeben...',
-                                  hintStyle: const TextStyle(
-                                    color: MyApp.muted,
-                                  ),
-                                  filled: true,
-                                  fillColor: Colors.white,
-                                  contentPadding: const EdgeInsets.all(18),
-                                  border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(18),
-                                  ),
-                                  enabledBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(18),
-                                    borderSide: const BorderSide(
-                                      color: MyApp.line,
-                                    ),
-                                  ),
-                                  focusedBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(18),
-                                    borderSide: const BorderSide(
-                                      color: MyApp.blue,
-                                      width: 1.5,
-                                    ),
-                                  ),
-                                ),
-                              ),
                             ],
                           ),
                         ),
@@ -1539,7 +2254,7 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                           color: const Color(0xFF86EFAC),
                                         ),
                                       ),
-                                      child: const Row(
+                                      child: Row(
                                         mainAxisAlignment:
                                             MainAxisAlignment.center,
                                         children: [
@@ -1550,7 +2265,12 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                           ),
                                           SizedBox(width: 8),
                                           Text(
-                                            'Nachricht gespeichert',
+                                            uiText(
+                                              'message_saved',
+                                              'Nachricht gespeichert',
+                                            ),
+                                            textDirection:
+                                                appLanguage.textDirection,
                                             style: TextStyle(
                                               color: MyApp.green,
                                               fontSize: 15,
@@ -1576,7 +2296,7 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                           color: const Color(0xFFFCA5A5),
                                         ),
                                       ),
-                                      child: const Row(
+                                      child: Row(
                                         mainAxisAlignment:
                                             MainAxisAlignment.center,
                                         children: [
@@ -1587,7 +2307,12 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                           ),
                                           SizedBox(width: 8),
                                           Text(
-                                            'Nachricht konnte nicht gespeichert werden',
+                                            uiText(
+                                              'message_save_failed',
+                                              'Nachricht konnte nicht gespeichert werden',
+                                            ),
+                                            textDirection:
+                                                appLanguage.textDirection,
                                             style: TextStyle(
                                               color: MyApp.red,
                                               fontSize: 14,
@@ -1626,19 +2351,75 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                           noteSaveFailed = false;
                                         });
 
+                                        final edited = notesController.text;
+
+                                        String normalizeNote(String value) {
+                                          return value
+                                              .replaceAll('\r\n', '\n')
+                                              .replaceAll('\r', '\n');
+                                        }
+
+                                        final comparableEdited = normalizeNote(
+                                          edited,
+                                        );
+                                        final comparableBaseline =
+                                            normalizeNote(noteBaseline);
+
+                                        String noteToSave = edited;
+
+                                        if (edited == noteBaseline) {
+                                          noteToSave = noteOriginal;
+                                        } else if (noteBaseline ==
+                                            noteOriginal) {
+                                          noteToSave = edited;
+                                        } else if (comparableEdited.startsWith(
+                                          comparableBaseline,
+                                        )) {
+                                          noteToSave =
+                                              noteOriginal +
+                                              comparableEdited.substring(
+                                                comparableBaseline.length,
+                                              );
+                                        }
+
+                                        debugPrint(
+                                          'NOTE_SAVE_V3: save button executed',
+                                        );
+
                                         final bool success =
-                                            await saveInternalNotes(
-                                              orderId,
-                                              notesController.text,
-                                            );
+                                            edited == noteBaseline
+                                            ? true
+                                            : await saveInternalNotes(
+                                                orderId,
+                                                noteToSave,
+                                              );
 
                                         if (!sheetContext.mounted) {
                                           return;
                                         }
 
-                                        if (success) {
-                                          order['internal_notes'] =
-                                              notesController.text;
+                                        if (success && edited != noteBaseline) {
+                                          noteOriginal = noteToSave;
+                                          noteTranslated = noteToSave;
+                                          noteBaseline = noteToSave;
+
+                                          notesController.text = noteToSave;
+
+                                          order['internal_notes'] = noteToSave;
+
+                                          final noteTranslations =
+                                              order['translations'];
+
+                                          if (noteTranslations is Map) {
+                                            final updated =
+                                                Map<String, dynamic>.from(
+                                                  noteTranslations,
+                                                );
+                                            updated.remove('internal_notes');
+                                            order['translations'] = updated;
+                                          }
+
+                                          noteShowOriginal = false;
                                         }
 
                                         setSheetState(() {
@@ -1675,8 +2456,11 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                     : const Icon(Icons.save_rounded),
                                 label: Text(
                                   isSavingNote
-                                      ? 'Wird gespeichert...'
-                                      : 'Nachricht speichern',
+                                      ? uiText('saving', 'Wird gespeichert...')
+                                      : uiText(
+                                          'save_message',
+                                          'Nachricht speichern',
+                                        ),
                                 ),
                                 style: ElevatedButton.styleFrom(
                                   backgroundColor: MyApp.blue,
@@ -1707,6 +2491,11 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
         );
       },
     );
+
+    noteSheetFuture.whenComplete(() {
+      noteSheetClosed = true;
+      liveNoteTimer?.cancel();
+    });
   }
 
   DateTime startOfWeek(DateTime date) {
@@ -1749,7 +2538,7 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
   String weekLabel() {
     return '${shortDate(selectedWeekStart)} – '
         '${shortDate(selectedWeekEnd)} '
-        '(KW ${calendarWeek(selectedWeekStart)})';
+        '(${uiText('calendar_week', 'KW')} ${calendarWeek(selectedWeekStart)})';
   }
 
   void previousWeek() {
@@ -1774,9 +2563,9 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
       initialDate: selectedWeekStart,
       firstDate: DateTime(2024),
       lastDate: DateTime.now().add(const Duration(days: 730)),
-      helpText: 'Kalenderwoche auswählen',
-      cancelText: 'Abbrechen',
-      confirmText: 'Übernehmen',
+      helpText: uiText('select_calendar_week', 'Kalenderwoche auswählen'),
+      cancelText: uiText('cancel', 'Abbrechen'),
+      confirmText: uiText('apply', 'Übernehmen'),
     );
 
     if (selectedDate == null) return;
@@ -1814,26 +2603,28 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
   }
 
   String orderTimeText(dynamic order) {
-    if (runningOrderTime == null) {
-      return '00:00:00';
+    if (runningOrderTime != null &&
+        runningOrderTime!['order_id'] == order['order_id']) {
+      int seconds = serverOrderSeconds;
+
+      if (serverOrderSecondsSyncedAt != null) {
+        seconds += DateTime.now()
+            .difference(serverOrderSecondsSyncedAt!)
+            .inSeconds;
+      }
+
+      final h = (seconds ~/ 3600).toString().padLeft(2, '0');
+      final m = ((seconds % 3600) ~/ 60).toString().padLeft(2, '0');
+      final s = (seconds % 60).toString().padLeft(2, '0');
+
+      return '$h:$m:$s';
     }
 
-    if (runningOrderTime!['order_id'] != order['order_id']) {
-      return '00:00:00';
-    }
+    final seconds = parseInteger(order['order_time_seconds'], fallback: 0);
 
-    final startedRaw = runningOrderTime!['started_at'];
-
-    if (startedRaw == null) {
-      return '00:00:00';
-    }
-
-    final started = DateTime.parse(startedRaw).toLocal();
-    final diff = DateTime.now().difference(started);
-
-    final h = diff.inHours.toString().padLeft(2, '0');
-    final m = diff.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final s = diff.inSeconds.remainder(60).toString().padLeft(2, '0');
+    final h = (seconds ~/ 3600).toString().padLeft(2, '0');
+    final m = ((seconds % 3600) ~/ 60).toString().padLeft(2, '0');
+    final s = (seconds % 60).toString().padLeft(2, '0');
 
     return '$h:$m:$s';
   }
@@ -1848,31 +2639,73 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
     return '$h:$m:$s';
   }
 
+  String displayObjectName(dynamic order) {
+    if (order is Map && appLanguage.enabled) {
+      final bool special =
+          order['is_special'] == true || order['order_type'] == 'special';
+
+      final translatedName = translatedContent(
+        order,
+        special ? 'special_object_name' : 'object_name',
+      );
+
+      if (translatedName != null && translatedName.trim().isNotEmpty) {
+        return translatedName.trim();
+      }
+    }
+
+    if (order == null) return uiText('no_object', 'Kein Objekt');
+
+    final bool isSpecial =
+        order['is_special'] == true || order['order_type'] == 'special';
+
+    if (isSpecial) {
+      final String specialName = (order['special_object_name'] ?? '')
+          .toString()
+          .trim();
+
+      return specialName.isNotEmpty
+          ? specialName
+          : uiText('special_order', 'Sonderauftrag');
+    }
+
+    final String normalName = (order['object_site']?['name'] ?? '')
+        .toString()
+        .trim();
+
+    return normalName.isNotEmpty
+        ? normalName
+        : uiText('no_object', 'Kein Objekt');
+  }
+
   String currentOrderTitle() {
     final source = isRunning ? runningEntry : selectedOrder;
 
-    if (source == null) return 'Kein Auftrag ausgewählt';
+    if (source == null)
+      return uiText('no_order_selected', 'Kein Auftrag ausgewählt');
 
     final order = source['order'];
     if (order != null && order['title'] != null) {
-      return order['title'];
+      return translatedContent(order, 'title') ?? order['title'].toString();
     }
 
     if (source['title'] != null) {
-      return source['title'];
+      return translatedContent(source, 'title') ?? source['title'].toString();
     }
 
-    return 'Auftrag';
+    return uiText('order', 'Auftrag');
   }
 
   String currentOrderAddress() {
     final source = isRunning ? runningEntry : selectedOrder;
 
-    if (source == null) return 'Bitte Auftrag auswählen';
+    if (source == null)
+      return uiText('select_order', 'Bitte Auftrag auswählen');
 
     final objectSite = source['object_site'] ?? source['order']?['object_site'];
 
-    if (objectSite == null) return 'Keine Objektadresse';
+    if (objectSite == null)
+      return uiText('no_object_address', 'Keine Objektadresse');
 
     final name = (objectSite['name'] ?? '').toString();
     final street = objectSite['street'] ?? '';
@@ -1885,7 +2718,9 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
       '$postcode $city'.trim(),
     ].where((value) => value.toString().trim().isNotEmpty).join(', ');
 
-    return parts.isEmpty ? 'Keine Objektadresse' : parts;
+    return parts.isEmpty
+        ? uiText('no_object_address', 'Keine Objektadresse')
+        : parts;
   }
 
   String timeRange(dynamic order) {
@@ -1893,10 +2728,75 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
     final end = order['end_time'] ?? '';
 
     if (start.toString().isEmpty && end.toString().isEmpty) {
-      return 'Keine Uhrzeit';
+      return uiText('no_time', 'Keine Uhrzeit');
     }
 
     return '$start - $end';
+  }
+
+  Future<void> showLanguageDialog() async {
+    await appLanguage.load(baseUrl: apiBaseUrl, token: widget.token);
+
+    if (!mounted || !appLanguage.enabled) return;
+
+    final selected = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Sprache / Language'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: ListView(
+            shrinkWrap: true,
+            children: appLanguage.availableLanguages.map((item) {
+              final code = item['code'].toString();
+
+              return ListTile(
+                title: Text(
+                  item['name'].toString(),
+                  textDirection: item['is_rtl'] == true
+                      ? TextDirection.rtl
+                      : TextDirection.ltr,
+                ),
+                trailing: appLanguage.language == code
+                    ? const Icon(Icons.check_circle_rounded, color: MyApp.blue)
+                    : null,
+                onTap: () => Navigator.pop(dialogContext, code),
+              );
+            }).toList(),
+          ),
+        ),
+      ),
+    );
+
+    if (!mounted || selected == null) return;
+
+    final success = await appLanguage.changeLanguage(
+      baseUrl: apiBaseUrl,
+      token: widget.token,
+      code: selected,
+    );
+
+    if (!mounted) return;
+
+    if (!success) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            uiText(
+              'language_save_failed',
+              'Sprache konnte nicht gespeichert werden.',
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+
+    await Future.wait([
+      loadOrders(),
+      loadWeekOrders(silent: true),
+      loadOrderHistory(),
+    ]);
   }
 
   Widget buildPremiumHeader() {
@@ -2009,11 +2909,32 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                               ),
                             ),
                             onSelected: (value) async {
-                              if (value == 'logout') {
+                              if (value == 'language') {
+                                await showLanguageDialog();
+                              } else if (value == 'logout') {
                                 await logout();
                               }
                             },
-                            itemBuilder: (context) => const [
+                            itemBuilder: (context) => [
+                              if (appLanguage.enabled)
+                                PopupMenuItem<String>(
+                                  value: 'language',
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        Icons.language_rounded,
+                                        color: MyApp.blue,
+                                      ),
+                                      SizedBox(width: 12),
+                                      Text(
+                                        'Sprache / Language',
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               PopupMenuItem<String>(
                                 value: 'logout',
                                 child: Row(
@@ -2024,7 +2945,8 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                     ),
                                     SizedBox(width: 12),
                                     Text(
-                                      'Abmelden',
+                                      uiText('logout', 'Abmelden'),
+                                      textDirection: appLanguage.textDirection,
                                       style: TextStyle(
                                         fontWeight: FontWeight.w700,
                                       ),
@@ -2093,8 +3015,9 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
             ),
           ),
           const SizedBox(height: 14),
-          const Text(
-            'Arbeitszeit',
+          Text(
+            uiText('working_time', 'Arbeitszeit'),
+            textDirection: appLanguage.textDirection,
             style: TextStyle(
               fontSize: 21,
               color: MyApp.black,
@@ -2119,10 +3042,10 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
           const SizedBox(height: 8),
           Text(
             active
-                ? 'Arbeitszeit läuft'
+                ? uiText('working_time_running', 'Arbeitszeit läuft')
                 : isPaused
-                ? 'Gestoppt'
-                : 'Bereit zum Start',
+                ? uiText('stopped', 'Gestoppt')
+                : uiText('ready_to_start', 'Bereit zum Start'),
             style: const TextStyle(
               fontSize: 16,
               color: MyApp.muted,
@@ -2172,7 +3095,7 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                   size: 32,
                 ),
                 label: Text(
-                  active ? 'Stopp' : 'Start',
+                  active ? uiText('stop', 'Stopp') : uiText('start', 'Start'),
                   style: const TextStyle(
                     fontSize: 20,
                     fontWeight: FontWeight.w900,
@@ -2213,8 +3136,9 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (includeTitle) ...[
-            const Text(
-              'Aufträge heute',
+            Text(
+              uiText('orders_today', 'Aufträge heute'),
+              textDirection: appLanguage.textDirection,
               style: TextStyle(
                 fontSize: 27,
                 fontWeight: FontWeight.w900,
@@ -2251,8 +3175,9 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                   ),
                 ),
                 const SizedBox(height: 21),
-                const Text(
-                  'Keine Aufträge geplant',
+                Text(
+                  uiText('no_orders_planned', 'Keine Aufträge geplant'),
+                  textDirection: appLanguage.textDirection,
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 21,
@@ -2261,9 +3186,12 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                   ),
                 ),
                 const SizedBox(height: 9),
-                const Text(
-                  'Für heute sind keine Aufträge geplant.\n'
-                  'Viel Erfolg bei deinen Aufgaben!',
+                Text(
+                  uiText(
+                    'no_orders_today',
+                    'Für heute sind keine Aufträge geplant.\n'
+                        'Viel Erfolg bei deinen Aufgaben!',
+                  ),
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 16,
@@ -2281,19 +3209,44 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
 
   List<Widget> buildOrderCards() {
     return orders.map<Widget>((order) {
-      final String objectName = (order['object_site']?['name'] ?? 'Kein Objekt')
-          .toString();
+      final String objectName = displayObjectName(order);
 
-      final String title = (order['title'] ?? 'Auftrag').toString();
+      final bool isSpecialOrder =
+          order['is_special'] == true || order['order_type'] == 'special';
 
-    final String internalNotes =
-    (order['internal_notes'] ?? '').toString().trim();
+      final String customerName = (order['customer_name'] ?? '')
+          .toString()
+          .trim();
 
-final bool showInternalNoteIndicator =
-    internalNotes.isNotEmpty;
+      final String title =
+          (translatedContent(order, 'title') ?? uiText('order', 'Auftrag'))
+              .toString();
 
-final bool internalNoteUnread =
-    order['internal_notes_employee_unread'] == true;
+      final String internalNotes = (order['internal_notes'] ?? '')
+          .toString()
+          .trim();
+
+      final bool showInternalNoteIndicator = internalNotes.isNotEmpty;
+
+      final bool internalNoteUnread =
+          order['internal_notes_employee_unread'] == true;
+
+      final bool internalNoteAdminUnread =
+          order['internal_notes_admin_unread'] == true;
+
+      final String internalNoteLastSender =
+          (order['internal_notes_last_sender'] ?? '').toString();
+
+      final Color internalNoteColor;
+
+      if (internalNoteUnread) {
+        internalNoteColor = MyApp.red;
+      } else if (internalNoteLastSender == 'employee' &&
+          !internalNoteAdminUnread) {
+        internalNoteColor = MyApp.green;
+      } else {
+        internalNoteColor = MyApp.blue;
+      }
 
       final String startTime = order['start_time']?.toString() ?? '';
 
@@ -2303,7 +3256,7 @@ final bool internalNoteUnread =
           ? '$startTime–$endTime'
           : startTime.isNotEmpty
           ? startTime
-          : 'Keine Uhrzeit';
+          : uiText('no_time', 'Keine Uhrzeit');
 
       final String orderKey = (order['assignment_id'] ?? order['order_id'])
           .toString();
@@ -2400,6 +3353,22 @@ final bool internalNoteUnread =
 
                                   const SizedBox(height: 10),
 
+                                  if (isSpecialOrder &&
+                                      customerName.isNotEmpty) ...[
+                                    Text(
+                                      customerName,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w700,
+                                        color: MyApp.muted,
+                                      ),
+                                    ),
+
+                                    const SizedBox(height: 5),
+                                  ],
+
                                   Text(
                                     objectName,
                                     maxLines: 2,
@@ -2418,6 +3387,7 @@ final bool internalNoteUnread =
 
                                     Text(
                                       title,
+                                      textDirection: appLanguage.textDirection,
                                       maxLines: 2,
                                       softWrap: true,
                                       overflow: TextOverflow.ellipsis,
@@ -2452,8 +3422,13 @@ final bool internalNoteUnread =
                                 ),
                                 child: Text(
                                   orderTimeIsRunning
-                                      ? 'Auftragszeit läuft: ${orderTimeText(order)}'
-                                      : 'Auftragszeit: 00:00:00',
+                                      ? uiText(
+                                              'order_time_running',
+                                              'Auftragszeit läuft',
+                                            ) +
+                                            ': ${orderTimeText(order)}'
+                                      : uiText('order_time', 'Auftragszeit') +
+                                            ': ${orderTimeText(order)}',
                                   style: const TextStyle(
                                     fontSize: 14,
                                     fontWeight: FontWeight.w800,
@@ -2489,8 +3464,14 @@ final bool internalNoteUnread =
                                   ),
                                   label: Text(
                                     orderTimeIsRunning
-                                        ? 'Auftrag stoppen'
-                                        : 'Auftrag starten',
+                                        ? uiText(
+                                            'stop_order',
+                                            'Auftrag stoppen',
+                                          )
+                                        : uiText(
+                                            'start_order',
+                                            'Auftrag starten',
+                                          ),
                                     style: const TextStyle(
                                       fontWeight: FontWeight.w900,
                                       fontSize: 15,
@@ -2547,7 +3528,9 @@ final bool internalNoteUnread =
                                     );
                                   },
                                   icon: const Icon(Icons.checklist_rounded),
-                                  label: const Text('Aufgaben öffnen'),
+                                  label: Text(
+                                    uiText('open_tasks', 'Aufgaben öffnen'),
+                                  ),
                                   style: OutlinedButton.styleFrom(
                                     foregroundColor: MyApp.blue,
                                     side: const BorderSide(
@@ -2585,10 +3568,8 @@ final bool internalNoteUnread =
                   height: 22,
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
-  color: internalNoteUnread
-      ? MyApp.red
-      : MyApp.blue,
-  shape: BoxShape.circle,
+                    color: internalNoteColor,
+                    shape: BoxShape.circle,
                     border: Border.all(color: Colors.white, width: 2),
                     boxShadow: const [
                       BoxShadow(
@@ -2648,8 +3629,9 @@ final bool internalNoteUnread =
                 if (orders.isEmpty)
                   buildEmptyOrdersCard()
                 else ...[
-                  const Text(
-                    'Aufträge heute',
+                  Text(
+                    uiText('orders_today', 'Aufträge heute'),
+                    textDirection: appLanguage.textDirection,
                     style: TextStyle(
                       fontSize: 27,
                       fontWeight: FontWeight.w900,
@@ -2679,9 +3661,17 @@ final bool internalNoteUnread =
       child: Row(
         children: [
           Expanded(
-            child: buildOrdersTabButton(index: 0, label: 'Wochenübersicht'),
+            child: buildOrdersTabButton(
+              index: 0,
+              label: uiText('week_overview', 'Wochenübersicht'),
+            ),
           ),
-          Expanded(child: buildOrdersTabButton(index: 1, label: 'Historie')),
+          Expanded(
+            child: buildOrdersTabButton(
+              index: 1,
+              label: uiText('history', 'Historie'),
+            ),
+          ),
         ],
       ),
     );
@@ -2807,7 +3797,7 @@ final bool internalNoteUnread =
         });
       },
       decoration: InputDecoration(
-        hintText: 'Kunde, Objekt oder Auftrag suchen',
+        hintText: uiText('search_orders', 'Kunde, Objekt oder Auftrag suchen'),
         prefixIcon: const Icon(Icons.search_rounded),
         suffixIcon: customerSearch.isNotEmpty
             ? IconButton(
@@ -2848,7 +3838,7 @@ final bool internalNoteUnread =
         });
       },
       decoration: InputDecoration(
-        hintText: 'Historie durchsuchen...',
+        hintText: uiText('search_history', 'Historie durchsuchen...'),
         prefixIcon: const Icon(Icons.search_rounded),
         suffixIcon: historySearch.isNotEmpty
             ? IconButton(
@@ -2878,7 +3868,13 @@ final bool internalNoteUnread =
   }
 
   Widget buildWeekDayHeader(double dayWidth) {
-    const labels = ['Mo', 'Di', 'Mi', 'Do', 'Fr'];
+    final labels = [
+      uiText('monday_short', 'Mo'),
+      uiText('tuesday_short', 'Di'),
+      uiText('wednesday_short', 'Mi'),
+      uiText('thursday_short', 'Do'),
+      uiText('friday_short', 'Fr'),
+    ];
 
     return Container(
       height: 62,
@@ -2902,6 +3898,7 @@ final bool internalNoteUnread =
                   children: [
                     Text(
                       labels[index],
+                      textDirection: appLanguage.textDirection,
                       style: const TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w900,
@@ -2967,19 +3964,37 @@ final bool internalNoteUnread =
   }
 
   Widget buildCalendarOrderCard(dynamic order) {
-    final String objectName = (order['object_site']?['name'] ?? 'Kein Objekt')
-        .toString();
+    final String objectName = displayObjectName(order);
 
-    final String title = (order['title'] ?? 'Auftrag').toString();
+    final String title =
+        (translatedContent(order, 'title') ?? uiText('order', 'Auftrag'))
+            .toString();
 
-   final String internalNotes =
-    (order['internal_notes'] ?? '').toString().trim();
+    final String internalNotes = (order['internal_notes'] ?? '')
+        .toString()
+        .trim();
 
-final bool showInternalNoteIndicator =
-    internalNotes.isNotEmpty;
+    final bool showInternalNoteIndicator = internalNotes.isNotEmpty;
 
-final bool internalNoteUnread =
-    order['internal_notes_employee_unread'] == true;
+    final bool internalNoteUnread =
+        order['internal_notes_employee_unread'] == true;
+
+    final bool internalNoteAdminUnread =
+        order['internal_notes_admin_unread'] == true;
+
+    final String internalNoteLastSender =
+        (order['internal_notes_last_sender'] ?? '').toString();
+
+    final Color internalNoteColor;
+
+    if (internalNoteUnread) {
+      internalNoteColor = MyApp.red;
+    } else if (internalNoteLastSender == 'employee' &&
+        !internalNoteAdminUnread) {
+      internalNoteColor = MyApp.green;
+    } else {
+      internalNoteColor = MyApp.blue;
+    }
 
     final String startTime = order['start_time']?.toString() ?? '';
 
@@ -3018,7 +4033,6 @@ final bool internalNoteUnread =
 
           showTaskSheet(Map<String, dynamic>.from(order));
         },
-
         borderRadius: BorderRadius.circular(10),
         child: Stack(
           clipBehavior: Clip.none,
@@ -3092,6 +4106,7 @@ final bool internalNoteUnread =
 
                           Text(
                             title,
+                            textDirection: appLanguage.textDirection,
                             maxLines: small ? 1 : 2,
                             softWrap: true,
                             overflow: TextOverflow.ellipsis,
@@ -3119,11 +4134,9 @@ final bool internalNoteUnread =
                     width: 22,
                     height: 22,
                     alignment: Alignment.center,
-                decoration: BoxDecoration(
-  color: internalNoteUnread
-      ? MyApp.red
-      : MyApp.blue,
-  shape: BoxShape.circle,
+                    decoration: BoxDecoration(
+                      color: internalNoteColor,
+                      shape: BoxShape.circle,
                       border: Border.all(color: Colors.white, width: 2),
                       boxShadow: const [
                         BoxShadow(
@@ -3199,7 +4212,7 @@ final bool internalNoteUnread =
 
       final String label = status['label']?.toString().trim().isNotEmpty == true
           ? status['label'].toString()
-          : 'Abwesend';
+          : uiText('absent', 'Abwesend');
 
       Color backgroundColor;
       Color labelBackgroundColor;
@@ -3396,12 +4409,13 @@ final bool internalNoteUnread =
         borderRadius: BorderRadius.circular(24),
         border: Border.all(color: MyApp.line),
       ),
-      child: const Column(
+      child: Column(
         children: [
           Icon(Icons.calendar_today_outlined, size: 46, color: MyApp.blue),
           SizedBox(height: 14),
           Text(
-            'Keine Aufträge in dieser Woche',
+            uiText('no_orders_week', 'Keine Aufträge in dieser Woche'),
+            textDirection: appLanguage.textDirection,
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: 19,
@@ -3411,8 +4425,11 @@ final bool internalNoteUnread =
           ),
           SizedBox(height: 7),
           Text(
-            'Für diese Kalenderwoche sind '
-            'keine Aufträge eingeplant.',
+            uiText(
+              'no_orders_week_description',
+              'Für diese Kalenderwoche sind '
+                  'keine Aufträge eingeplant.',
+            ),
             textAlign: TextAlign.center,
             style: TextStyle(fontSize: 15, color: MyApp.muted),
           ),
@@ -3462,12 +4479,13 @@ final bool internalNoteUnread =
           borderRadius: BorderRadius.circular(24),
           border: Border.all(color: MyApp.line),
         ),
-        child: const Column(
+        child: Column(
           children: [
             Icon(Icons.history_rounded, size: 48, color: MyApp.blue),
             SizedBox(height: 14),
             Text(
-              'Noch keine Auftragshistorie',
+              uiText('no_order_history', 'Noch keine Auftragshistorie'),
+              textDirection: appLanguage.textDirection,
               textAlign: TextAlign.center,
               style: TextStyle(
                 fontSize: 19,
@@ -3490,11 +4508,12 @@ final bool internalNoteUnread =
           final customer =
               order['customer']?['name'] ??
               order['customer_name'] ??
-              'Kein Kunde';
+              uiText('no_customer', 'Kein Kunde');
 
-          final objectName = order['object_site']?['name'] ?? 'Kein Objekt';
+          final String objectName = displayObjectName(order);
 
-          final title = order['title'] ?? 'Auftrag';
+          final title =
+              translatedContent(order, 'title') ?? uiText('order', 'Auftrag');
 
           return Container(
             width: double.infinity,
@@ -3541,6 +4560,7 @@ final bool internalNoteUnread =
                           const SizedBox(height: 3),
                           Text(
                             title.toString(),
+                            textDirection: appLanguage.textDirection,
                             style: const TextStyle(
                               fontSize: 15,
                               fontWeight: FontWeight.w700,
@@ -3628,12 +4648,13 @@ final bool internalNoteUnread =
                   ),
                 ),
                 const SizedBox(width: 15),
-                const Expanded(
+                Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Aufträge',
+                        uiText('orders', 'Aufträge'),
+                        textDirection: appLanguage.textDirection,
                         style: TextStyle(
                           fontSize: 30,
                           fontWeight: FontWeight.w900,
@@ -3642,7 +4663,11 @@ final bool internalNoteUnread =
                       ),
                       SizedBox(height: 3),
                       Text(
-                        'Wochenplanung und Historie',
+                        uiText(
+                          'weekly_planning_history',
+                          'Wochenplanung und Historie',
+                        ),
+                        textDirection: appLanguage.textDirection,
                         style: TextStyle(fontSize: 15, color: MyApp.muted),
                       ),
                     ],
@@ -3680,11 +4705,13 @@ final bool internalNoteUnread =
               .toString()
               .toLowerCase();
 
-      final objectName = (order['object_site']?['name'] ?? '')
-          .toString()
-          .toLowerCase();
+      final objectName = displayObjectName(order).toLowerCase();
 
-      final title = (order['title'] ?? '').toString().toLowerCase();
+      final title =
+          ((order['title'] ?? '').toString() +
+                  ' ' +
+                  (translatedContent(order, 'title') ?? ''))
+              .toLowerCase();
 
       final orderNumber = (order['order_number'] ?? '')
           .toString()
@@ -3771,7 +4798,11 @@ final bool internalNoteUnread =
           .toString()
           .toLowerCase();
 
-      final title = (order['title'] ?? '').toString().toLowerCase();
+      final title =
+          ((order['title'] ?? '').toString() +
+                  ' ' +
+                  (translatedContent(order, 'title') ?? ''))
+              .toLowerCase();
 
       final orderNumber = (order['order_number'] ?? '')
           .toString()
@@ -3828,14 +4859,14 @@ final bool internalNoteUnread =
                     child: buildNavigationItem(
                       index: 0,
                       icon: Icons.home_rounded,
-                      label: 'Start',
+                      label: uiText('start', 'Start'),
                     ),
                   ),
                   Expanded(
                     child: buildNavigationItem(
                       index: 1,
                       icon: Icons.assignment_outlined,
-                      label: 'Aufträge',
+                      label: uiText('orders', 'Aufträge'),
                     ),
                   ),
                 ],

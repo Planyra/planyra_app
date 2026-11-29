@@ -1,4 +1,4 @@
-package de.planyra.planyra_app
+package de.planyra.app
 
 import io.flutter.embedding.android.FlutterActivity
 
