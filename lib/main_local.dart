@@ -465,9 +465,13 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
         token == widget.token;
 
     try {
-      final supported = PlanyraPush.supported();
+      bool supported = false;
 
-      if (!supported) return;
+      try {
+        supported = PlanyraPush.supported();
+      } catch (_) {
+        debugPrint('Push-Unterstuetzung nicht ermittelbar.');
+      }
 
       final response = await http.get(
         Uri.parse('$apiBaseUrl/me'),
@@ -540,8 +544,19 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
     if (!mounted ||
         _pushBusy ||
         _pushLoggingOut ||
-        !_pushModuleEnabled ||
-        !_pushAvailable) {
+        !_pushModuleEnabled) {
+      return;
+    }
+
+    if (!_pushAvailable) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Push wird auf diesem Geraet momentan nicht erkannt. '
+            'Bitte PLANYRA als installierte App oeffnen.',
+          ),
+        ),
+      );
       return;
     }
 
@@ -559,6 +574,13 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
     final publicKey = _pushPublicKey;
 
     if (publicKey == null || publicKey.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Push-Konfiguration konnte nicht geladen werden.',
+          ),
+        ),
+      );
       return;
     }
 
@@ -3498,7 +3520,7 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                             },
                             itemBuilder: (context) => [
 
-                              if (_pushModuleEnabled && _pushAvailable)
+                              if (_pushModuleEnabled)
                                 PopupMenuItem<String>(
                                   value: 'push_notifications',
                                   child: Row(
