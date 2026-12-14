@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'task_photos.dart';
 import 'services/app_language.dart';
+import 'services/planyra_push.dart';
 
 /// ------------------------------------------------------------
 /// Umgebung auswählen
@@ -436,6 +437,430 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
   final ValueNotifier<bool> photoDocumentationEnabled = ValueNotifier(false);
   int _photoModuleRequest = 0;
 
+  // PLANYRA_PUSH_FLUTTER_START
+
+  bool _pushModuleEnabled = false;
+  bool _pushAvailable = false;
+  bool _pushBusy = false;
+  bool _pushLoggingOut = false;
+
+  int _pushModuleRequest = 0;
+
+  String? _pushPublicKey;
+
+  // Registrierung bleibt bis zum Abschluss
+  // der sicheren Kontozuordnung gesperrt.
+  static const bool _pushRegistrationReady = true;
+
+  Future<void> loadPushModule() async {
+    if (!mounted || _pushLoggingOut) return;
+
+    final request = ++_pushModuleRequest;
+    final token = widget.token;
+
+    bool valid() =>
+        mounted &&
+        !_pushLoggingOut &&
+        request == _pushModuleRequest &&
+        token == widget.token;
+
+    try {
+      final supported = PlanyraPush.supported();
+
+      if (!supported) return;
+
+      final response = await http.get(
+        Uri.parse('$apiBaseUrl/me'),
+        headers: {
+          'Authorization': 'Bearer $token',
+          'Accept': 'application/json',
+        },
+      ).timeout(const Duration(seconds: 10));
+
+      if (!valid()) return;
+
+      bool enabled = false;
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+
+        enabled = data is Map &&
+            data['push_notifications_enabled'] == true;
+      }
+
+      if (!enabled) {
+        setState(() {
+          _pushAvailable = supported;
+          _pushModuleEnabled = false;
+          _pushPublicKey = null;
+        });
+
+        return;
+      }
+
+      final configuration = await http.get(
+        Uri.parse('$apiBaseUrl/push/config'),
+        headers: {
+          'Authorization': 'Bearer $token',
+          'Accept': 'application/json',
+        },
+      ).timeout(const Duration(seconds: 10));
+
+      if (!valid()) return;
+
+      String? publicKey;
+
+      if (configuration.statusCode == 200) {
+        final data = jsonDecode(configuration.body);
+
+        if (data is Map && data['public_key'] is String) {
+          publicKey = data['public_key'] as String;
+        }
+      }
+
+      setState(() {
+        _pushAvailable = supported;
+        _pushModuleEnabled = true;
+        _pushPublicKey = publicKey;
+      });
+
+    } catch (_) {
+      if (!valid()) return;
+
+      setState(() {
+        _pushModuleEnabled = false;
+        _pushPublicKey = null;
+      });
+    }
+  }
+
+  // PLANYRA_DEVICE_ACTIVATION
+
+  Future<void> activatePushNotifications() async {
+    if (!mounted ||
+        _pushBusy ||
+        _pushLoggingOut ||
+        !_pushModuleEnabled ||
+        !_pushAvailable) {
+      return;
+    }
+
+    if (!_pushRegistrationReady) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Benachrichtigungen werden derzeit eingerichtet.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    final publicKey = _pushPublicKey;
+
+    if (publicKey == null || publicKey.isEmpty) {
+      return;
+    }
+
+    final token = widget.token;
+
+    bool valid() =>
+        mounted &&
+        !_pushLoggingOut &&
+        _pushModuleEnabled &&
+        widget.token == token;
+
+    setState(() {
+      _pushBusy = true;
+    });
+
+    String? registeredEndpoint;
+    bool subscribed = false;
+
+    try {
+      // Berechtigung direkt aus der Benutzeraktion anfordern.
+      final permission =
+          await PlanyraPush.requestPermission();
+
+      if (!valid()) return;
+
+      if (permission != 'granted') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Benachrichtigungen wurden nicht erlaubt.',
+            ),
+          ),
+        );
+        return;
+      }
+
+      final prepared = await PlanyraPush.prepare()
+          .timeout(const Duration(seconds: 15));
+
+      if (!valid()) return;
+
+      if (!prepared) {
+        throw StateError('Service Worker nicht bereit.');
+      }
+
+      final subscription = await PlanyraPush.subscribe(publicKey)
+          .timeout(const Duration(seconds: 15));
+
+      subscribed = true;
+
+      if (!valid()) {
+        throw StateError('Sitzung nicht mehr aktiv.');
+      }
+
+      final subscriptionData = jsonDecode(subscription);
+
+      if (subscriptionData is! Map ||
+          subscriptionData['endpoint'] is! String) {
+        throw StateError('Ungueltige Geräteregistrierung.');
+      }
+
+      registeredEndpoint =
+          subscriptionData['endpoint'] as String;
+
+      final response = await http.put(
+        Uri.parse('$apiBaseUrl/push/subscription'),
+        headers: {
+          'Authorization': 'Bearer $token',
+          'Accept': 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: subscription,
+      ).timeout(const Duration(seconds: 15));
+
+      if (!valid()) {
+        throw StateError('Sitzung nicht mehr aktiv.');
+      }
+
+      if (response.statusCode != 200) {
+        throw StateError(
+          'Geräteregistrierung nicht bestaetigt.',
+        );
+      }
+
+      final data = jsonDecode(response.body);
+
+      if (data is! Map ||
+          data['success'] != true ||
+          data['registered'] != true ||
+          data['binding_id'] is! String) {
+        throw StateError('Ungueltige Registrierungsantwort.');
+      }
+
+      final bindingId = data['binding_id'] as String;
+
+      final bound = await PlanyraPush.bindSession(bindingId)
+          .timeout(const Duration(seconds: 15));
+
+      if (!bound || !valid()) {
+        throw StateError('Sitzungszuordnung fehlgeschlagen.');
+      }
+
+      await syncPushBadge(force: true);
+
+      if (!mounted || !valid()) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Benachrichtigungen wurden aktiviert.',
+          ),
+        ),
+      );
+
+    } catch (_) {
+
+      if (registeredEndpoint != null) {
+        try {
+          await http.delete(
+            Uri.parse('$apiBaseUrl/push/subscription'),
+            headers: {
+              'Authorization': 'Bearer $token',
+              'Accept': 'application/json',
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({
+              'endpoint': registeredEndpoint,
+            }),
+          ).timeout(const Duration(seconds: 5));
+        } catch (_) {}
+      }
+
+      if (subscribed && valid()) {
+        try {
+          await PlanyraPush.unsubscribe()
+              .timeout(const Duration(seconds: 8));
+        } catch (_) {}
+      }
+
+      if (valid()) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Benachrichtigungen konnten nicht aktiviert werden.',
+            ),
+          ),
+        );
+      }
+
+    } finally {
+      if (mounted &&
+          !_pushLoggingOut &&
+          widget.token == token) {
+        setState(() {
+          _pushBusy = false;
+        });
+      }
+    }
+  }
+
+
+  // PLANYRA_BADGE_SYNC
+
+  bool _pushBadgeSyncRunning = false;
+
+  DateTime? _lastPushBadgeSync;
+
+  // PLANYRA_VERIFIED_BADGE_SYNC
+
+  bool _pushBadgeSyncPending = false;
+
+  Future<void> syncPushBadge({
+    bool force = false,
+  }) async {
+    if (!mounted ||
+        _pushLoggingOut ||
+        !_pushRegistrationReady) {
+      return;
+    }
+
+    if (_pushBadgeSyncRunning) {
+      if (force) _pushBadgeSyncPending = true;
+      return;
+    }
+
+    final lastSync = _lastPushBadgeSync;
+
+    if (!force &&
+        lastSync != null &&
+        DateTime.now().difference(lastSync).inSeconds < 30) {
+      return;
+    }
+
+    final token = widget.token;
+
+    bool valid() =>
+        mounted &&
+        !_pushLoggingOut &&
+        widget.token == token;
+
+    _pushBadgeSyncRunning = true;
+    _lastPushBadgeSync = DateTime.now();
+
+    try {
+      if (!PlanyraPush.supported()) return;
+
+      final permission = await PlanyraPush.permission();
+
+      if (!valid() || permission != 'granted') return;
+
+      final subscription =
+          await PlanyraPush.currentSubscription()
+              .timeout(const Duration(seconds: 10));
+
+      if (!valid() || subscription.isEmpty) return;
+
+      final subscriptionData = jsonDecode(subscription);
+
+      if (subscriptionData is! Map ||
+          subscriptionData['endpoint'] is! String) {
+        return;
+      }
+
+      final response = await http.post(
+        Uri.parse('$apiBaseUrl/push/status'),
+        headers: {
+          'Authorization': 'Bearer $token',
+          'Accept': 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode({
+          'endpoint': subscriptionData['endpoint'],
+        }),
+      ).timeout(const Duration(seconds: 10));
+
+      if (!valid()) return;
+
+      if (response.statusCode != 200) return;
+
+      final data = jsonDecode(response.body);
+
+      if (data is! Map) return;
+
+      if (data['enabled'] != true) {
+        // PLANYRA_DISABLED_MODULE_CLEANUP
+
+        await PlanyraPush.clearSession()
+            .timeout(const Duration(seconds: 15));
+
+        if (!valid()) return;
+
+        await PlanyraPush.setBadge(0)
+            .timeout(const Duration(seconds: 5));
+
+        if (!valid()) return;
+
+        setState(() {
+          _pushModuleEnabled = false;
+          _pushPublicKey = null;
+        });
+        return;
+      }
+
+      if (data['registered'] != true) return;
+
+      final bindingId = data['binding_id'];
+      final count = data['push_unread_count'];
+      final timestamp = data['badge_timestamp'];
+
+      if (timestamp is! int || timestamp <= 0) return;
+
+      if (bindingId is! String ||
+          !RegExp(r'^[a-f0-9]{64}$').hasMatch(bindingId) ||
+          count is! int ||
+          count < 0) {
+        return;
+      }
+
+      if (!valid()) return;
+
+      await PlanyraPush.syncBadge(bindingId, count, timestamp)
+          .timeout(const Duration(seconds: 15));
+
+    } catch (_) {
+      debugPrint(
+        'Push-Badge konnte nicht synchronisiert werden.',
+      );
+    } finally {
+      _pushBadgeSyncRunning = false;
+
+      final pending = _pushBadgeSyncPending;
+      _pushBadgeSyncPending = false;
+
+      if (pending && mounted && !_pushLoggingOut) {
+        await syncPushBadge(force: true);
+      }
+    }
+  }
+
+  // PLANYRA_PUSH_FLUTTER_END
+
+
   int _selectedNavigationIndex = 0;
   Timer? _refreshTimer;
   Timer? _clockTimer;
@@ -497,6 +922,8 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
     appLanguage.load(baseUrl: apiBaseUrl, token: widget.token);
 
     loadAll();
+    loadPushModule();
+    syncPushBadge(force: true);
 
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
@@ -515,6 +942,7 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
     _refreshTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       refreshAppDataSilently();
       refreshLanguageSettings();
+      syncPushBadge();
     });
   }
 
@@ -522,6 +950,10 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
   void didUpdateWidget(covariant TimeScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.token != widget.token) {
+      _pushModuleRequest++;
+      _pushModuleEnabled = false;
+      _pushPublicKey = null;
+      loadPushModule();
       _lastLanguageRefresh = null;
       appLanguage.reset();
 
@@ -616,6 +1048,8 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
     super.didChangeAppLifecycleState(state);
 
     if (state == AppLifecycleState.resumed) {
+      loadPushModule();
+      syncPushBadge(force: true);
       refreshAppDataSilently();
       refreshLanguageSettings(force: true);
     }
@@ -639,6 +1073,60 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> logout() async {
+    // PLANYRA_SECURE_PUSH_LOGOUT
+
+    if (_pushLoggingOut) return;
+
+    _pushLoggingOut = true;
+    _pushModuleRequest++;
+    _pushModuleEnabled = false;
+    _pushPublicKey = null;
+
+    _refreshTimer?.cancel();
+    _clockTimer?.cancel();
+
+    final logoutToken = widget.token;
+
+    try {
+      if (PlanyraPush.supported()) {
+        final removed = await PlanyraPush.unsubscribe()
+            .timeout(const Duration(seconds: 8));
+
+        if (!removed) {
+          debugPrint('Push-Registrierung nicht vollstaendig entfernt.');
+        }
+      }
+    } catch (_) {
+      debugPrint('Lokale Push-Abmeldung fehlgeschlagen.');
+    }
+
+    try {
+      final response = await http.post(
+        Uri.parse('$apiBaseUrl/logout'),
+        headers: {
+          'Authorization': 'Bearer $logoutToken',
+          'Accept': 'application/json',
+        },
+      ).timeout(const Duration(seconds: 8));
+
+      if (response.statusCode != 200 &&
+          response.statusCode != 204 &&
+          response.statusCode != 401) {
+        debugPrint('Serverseitige Abmeldung nicht bestaetigt.');
+      }
+    } catch (_) {
+      debugPrint('Serverseitige Abmeldung nicht erreichbar.');
+    }
+
+    try {
+      if (PlanyraPush.supported()) {
+        await PlanyraPush.setBadge(0)
+            .timeout(const Duration(seconds: 3));
+      }
+    } catch (_) {
+      debugPrint('Badge konnte nicht entfernt werden.');
+    }
+
     appLanguage.reset();
     await secureStorage.delete(key: 'employee_token_local');
 
@@ -1166,6 +1654,91 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
     }
   }
 
+
+  // PLANYRA_INDIVIDUAL_READ_FLUTTER
+
+  Future<void> markDisplayedPushNoteRead(
+    Map<String, dynamic> order,
+    String expectedToken,
+  ) async {
+    if (!mounted ||
+        _pushLoggingOut ||
+        widget.token != expectedToken ||
+        order['push_individual_read_status'] != true ||
+        order['internal_notes_employee_unread'] != true) {
+      return;
+    }
+
+    final orderId = int.tryParse(
+      (order['order_id'] ?? order['id'])?.toString() ?? '',
+    );
+
+    final notificationId = int.tryParse(
+      order['push_notification_id']?.toString() ?? '',
+    );
+
+    final revision = order['note_revision']?.toString();
+
+    if (orderId == null ||
+        notificationId == null ||
+        notificationId < 1 ||
+        revision == null ||
+        revision.length != 64) {
+      return;
+    }
+
+    try {
+      final response = await http.post(
+        Uri.parse(
+          '$apiBaseUrl/orders/$orderId/internal-notes/read',
+        ),
+        headers: {
+          'Authorization': 'Bearer $expectedToken',
+          'Accept': 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode({
+          'push_notification_id': notificationId,
+          'note_revision': revision,
+        }),
+      ).timeout(const Duration(seconds: 10));
+
+      if (!mounted ||
+          _pushLoggingOut ||
+          widget.token != expectedToken) {
+        return;
+      }
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+
+        if (data is! Map ||
+            data['success'] != true ||
+            data['internal_notes_employee_unread'] is! bool) {
+          return;
+        }
+
+        await syncPushBadge(force: true);
+
+        if (!mounted ||
+            _pushLoggingOut ||
+            widget.token != expectedToken) {
+          return;
+        }
+
+        await Future.wait([
+          loadOrders(),
+          loadWeekOrders(silent: true),
+        ]);
+      }
+
+    } catch (_) {
+      debugPrint(
+        'Individueller Lesestatus konnte nicht aktualisiert werden.',
+      );
+    }
+  }
+
   Future<bool> markInternalNotesRead(int orderId) async {
     try {
       final response = await http.post(
@@ -1384,6 +1957,13 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
     Timer? liveNoteTimer;
     bool noteSheetClosed = false;
 
+    final pushSheetToken = widget.token;
+
+    final pushNoteSnapshot =
+        Map<String, dynamic>.from(order);
+
+    bool pushReadScheduled = false;
+
     bool phoneCopied = false;
     bool emailCopied = false;
 
@@ -1397,6 +1977,28 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
       builder: (sheetContext) {
         return StatefulBuilder(
           builder: (sheetContext, setSheetState) {
+
+            if (!pushReadScheduled &&
+                pushNoteSnapshot['push_individual_read_status'] == true &&
+                pushNoteSnapshot['internal_notes_employee_unread'] == true) {
+              pushReadScheduled = true;
+
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (noteSheetClosed ||
+                    !mounted ||
+                    !sheetContext.mounted ||
+                    ModalRoute.of(sheetContext)?.isCurrent != true ||
+                    widget.token != pushSheetToken) {
+                  return;
+                }
+
+                markDisplayedPushNoteRead(
+                  pushNoteSnapshot,
+                  pushSheetToken,
+                );
+              });
+            }
+
             liveNoteTimer ??= Timer.periodic(const Duration(seconds: 2), (_) {
               if (noteSheetClosed || !mounted || !sheetContext.mounted) {
                 liveNoteTimer?.cancel();
@@ -2888,11 +3490,39 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                             onSelected: (value) async {
                               if (value == 'language') {
                                 await showLanguageDialog();
+                              } else if (value == 'push_notifications') {
+                                await activatePushNotifications();
                               } else if (value == 'logout') {
                                 await logout();
                               }
                             },
                             itemBuilder: (context) => [
+
+                              if (_pushModuleEnabled && _pushAvailable)
+                                PopupMenuItem<String>(
+                                  value: 'push_notifications',
+                                  child: Row(
+                                    children: [
+                                      const Icon(
+                                        Icons.notifications_active_outlined,
+                                        color: MyApp.blue,
+                                      ),
+                                      const SizedBox(width: 12),
+                                      Flexible(
+                                        child: Text(
+                                          uiText(
+                                            'push_notifications_activate',
+                                            'Benachrichtigungen aktivieren',
+                                          ),
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+
                               if (appLanguage.enabled)
                                 PopupMenuItem<String>(
                                   value: 'language',
@@ -3481,8 +4111,8 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
                                     );
 
                                     if (orderId != null &&
-                                        order['internal_notes_employee_unread'] ==
-                                            true) {
+              order['push_individual_read_status'] != true &&
+              order['internal_notes_employee_unread'] == true) {
                                       final bool marked =
                                           await markInternalNotesRead(orderId);
 
@@ -3991,6 +4621,7 @@ class _TimeScreenState extends State<TimeScreen> with WidgetsBindingObserver {
           );
 
           if (orderId != null &&
+              order['push_individual_read_status'] != true &&
               order['internal_notes_employee_unread'] == true) {
             final bool marked = await markInternalNotesRead(orderId);
 
